@@ -44,12 +44,12 @@ class PromptTemplateVault:
         if self.storage_path:
             os.makedirs(os.path.dirname(os.path.abspath(self.storage_path)) or ".", exist_ok=True)
             with open(self.storage_path, "w", encoding="utf-8") as f:
-                json.dump(self.templates, f, indent=2)
+                json.dump(self.templates, f, indent=2, ensure_ascii=False)
 
         return entry
 
     def render(self, name: str, version: Optional[str] = None, params: Optional[Dict[str, Any]] = None) -> str:
-        """Interpolate parameters into the specified prompt template."""
+        """Single-pass interpolate parameters into prompt template, preventing nested placeholder expansion."""
         params = params or {}
         # Find template
         matching = [v for k, v in self.templates.items() if v["name"] == name]
@@ -69,11 +69,11 @@ class PromptTemplateVault:
         if missing:
             raise ValueError(f"Missing required template parameter(s): {missing}")
 
-        rendered = selected["template"]
-        for k, v in params.items():
-            rendered = rendered.replace(f"{{{{{k}}}}}", str(v))
-
-        return rendered
+        return re.sub(
+            r"\{\{([a-zA-Z0-9_]+)\}\}",
+            lambda m: str(params[m.group(1)]) if m.group(1) in params else m.group(0),
+            selected["template"],
+        )
 
 
 def execute_prompt_template_vault(
@@ -134,7 +134,7 @@ def execute_prompt_template_vault(
     if output_path:
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+            json.dump(result, out_f, indent=2, ensure_ascii=False)
 
     return result
 

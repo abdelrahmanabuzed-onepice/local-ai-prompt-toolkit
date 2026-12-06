@@ -1,5 +1,9 @@
 # Local AI Prompt Toolkit
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Portfolio Hub](https://img.shields.io/badge/Portfolio-local--ai--prompt--toolkit-0ea5e9)](https://abdelrahmanabuzed-onepice.github.io/#local-ai-prompt-toolkit)
+
 A modular Python toolkit for local LLM inference benchmarking, polymorphic prompt engineering, semantic retrieval ranking, and RAG preprocessing pipelines.
 
 ## Architecture
@@ -85,7 +89,8 @@ Execute the unit test suite:
 pytest tests/
 ```
 
-## Author
+## Author & Bilingual Summary (نبذة عربية)
 
-Abdelrahman Abouzed  
-GitHub: [abdelrahmanabuzed-onepice](https://github.com/abdelrahmanabuzed-onepice)
+Abdelrahman Abouzed — [GitHub `@abdelrahmanabuzed-onepice`](https://github.com/abdelrahmanabuzed-onepice) • [Portfolio Hub (`#local-ai-prompt-toolkit`)](https://abdelrahmanabuzed-onepice.github.io/#local-ai-prompt-toolkit) • [LocalAI Bench Studio](https://github.com/abdelrahmanabuzed-onepice/localai-bench-studio) • [BugHunter AI](https://github.com/abdelrahmanabuzed-onepice/bughunter-ai).
+
+**بالعربية:** أدوات هندسة الأوامر للنماذج المحلية (Ollama/Vulkan)، تقدير التوكنات للنصوص العربية والإنجليزية، كشف حقن الأوامر (Prompt Injection)، وحجب التوكنات والعناوين العامة.

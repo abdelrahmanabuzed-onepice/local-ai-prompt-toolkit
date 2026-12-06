@@ -1,5 +1,7 @@
 """LLM token usage and context window budget estimator across model architectures."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import math
@@ -10,22 +12,33 @@ from typing import Any, Dict, List, Optional
 
 # Standard context windows and character-to-token ratios
 MODEL_PROFILES = {
-    "llama3-8b": {"context_window": 8192, "char_per_token": 3.8, "overhead_per_message": 3},
-    "llama3.1-8b": {"context_window": 131072, "char_per_token": 3.8, "overhead_per_message": 3},
-    "mistral-7b": {"context_window": 32768, "char_per_token": 3.9, "overhead_per_message": 3},
-    "gpt-4o": {"context_window": 128000, "char_per_token": 4.0, "overhead_per_message": 4},
-    "gpt-4": {"context_window": 8192, "char_per_token": 4.0, "overhead_per_message": 4},
-    "claude-3.5-sonnet": {"context_window": 200000, "char_per_token": 3.7, "overhead_per_message": 3},
+    "llama3-8b": {"context_window": 8192, "char_per_token": 3.8, "arabic_char_per_token": 2.0, "overhead_per_message": 3},
+    "dolphin-llama3": {"context_window": 8192, "char_per_token": 3.8, "arabic_char_per_token": 2.0, "overhead_per_message": 3},
+    "llama3.1-8b": {"context_window": 131072, "char_per_token": 3.8, "arabic_char_per_token": 2.0, "overhead_per_message": 3},
+    "qwen2.5-7b": {"context_window": 32768, "char_per_token": 3.7, "arabic_char_per_token": 1.9, "overhead_per_message": 3},
+    "qwen2.5-14b": {"context_window": 32768, "char_per_token": 3.7, "arabic_char_per_token": 1.9, "overhead_per_message": 3},
+    "mistral-7b": {"context_window": 32768, "char_per_token": 3.9, "arabic_char_per_token": 2.0, "overhead_per_message": 3},
+    "gpt-4o": {"context_window": 128000, "char_per_token": 4.0, "arabic_char_per_token": 2.1, "overhead_per_message": 4},
+    "gpt-4": {"context_window": 8192, "char_per_token": 4.0, "arabic_char_per_token": 2.1, "overhead_per_message": 4},
+    "claude-3.5-sonnet": {"context_window": 200000, "char_per_token": 3.7, "arabic_char_per_token": 2.0, "overhead_per_message": 3},
+    "claude-sonnet-4": {"context_window": 200000, "char_per_token": 3.7, "arabic_char_per_token": 2.0, "overhead_per_message": 3},
+    "gemini-2.5-flash": {"context_window": 1048576, "char_per_token": 4.0, "arabic_char_per_token": 2.2, "overhead_per_message": 3},
 }
 
 
-def _estimate_tokens(text: str, char_per_token: float = 3.8) -> int:
-    """Estimate token count based on whitespace, punctuation, and character heuristics."""
-    # Split on words and punctuation
+def _estimate_tokens(
+    text: str,
+    char_per_token: float = 3.8,
+    arabic_char_per_token: float = 2.0,
+) -> int:
+    """Estimate token count accounting for denser Arabic BPE tokenization alongside English."""
+    if not text:
+        return 0
     tokens = re.findall(r"\w+|[^\w\s]", text)
     by_tokens = len(tokens)
-    by_chars = len(text) / char_per_token
-    # Weighted average of lexical items and character length
+    arabic_chars = sum(1 for ch in text if "\u0600" <= ch <= "\u06FF")
+    other_chars = len(text) - arabic_chars
+    by_chars = (arabic_chars / arabic_char_per_token) + (other_chars / char_per_token)
     return max(1, int(math.ceil((by_tokens * 0.4) + (by_chars * 0.6))))
 
 
@@ -59,7 +72,12 @@ def execute_token_budget_estimator(
     model_key = target_model.lower()
     profile = MODEL_PROFILES.get(model_key, MODEL_PROFILES["llama3-8b"])
 
-    estimated_input_tokens = _estimate_tokens(content, profile["char_per_token"])
+    estimated_input_tokens = _estimate_tokens(
+        content,
+        char_per_token=profile["char_per_token"],
+        arabic_char_per_token=profile.get("arabic_char_per_token", 2.0),
+    )
+    arabic_char_count = sum(1 for ch in content if "\u0600" <= ch <= "\u06FF")
     total_budget = profile["context_window"]
     available_headroom = total_budget - estimated_input_tokens - reserved_output_tokens
     fits_in_context = available_headroom >= 0
@@ -70,6 +88,7 @@ def execute_token_budget_estimator(
         "model": target_model,
         "context_window_limit": total_budget,
         "character_count": len(content),
+        "arabic_character_count": arabic_char_count,
         "estimated_prompt_tokens": estimated_input_tokens,
         "reserved_completion_tokens": reserved_output_tokens,
         "remaining_headroom_tokens": max(0, available_headroom),
