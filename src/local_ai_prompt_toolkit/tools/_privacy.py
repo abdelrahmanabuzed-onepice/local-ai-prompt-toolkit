@@ -5,6 +5,8 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import urllib.error
+import urllib.request
 from urllib.parse import urlparse, urlsplit
 
 _LOCAL_NETS = (
@@ -39,8 +41,8 @@ _AUTH_HEADER_RE = re.compile(
 )
 _CLI_SECRET_RE = re.compile(
     r"("
-    r"--?(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|token|password|passwd|pwd|pass|secret)\s*(?:=|\s+)\s*[\"']?"
-    r"|\b(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|token|password|passwd|pwd|pass|secret)[\"']?\s*[:=]\s*[\"']?"
+    r"--?(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|token|password|passwd|pwd|pass|secret)\s*(?:=|\s+)\s*[\"']?"
+    r"|\b(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|token|password|passwd|pwd|pass|secret)[\"']?\s*[:=]\s*[\"']?"
     r")"
     r"(?!\[REDACTED\b)([^\s'\",;]+)",
     re.IGNORECASE,
@@ -49,18 +51,21 @@ _TOKEN_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_-])("
     r"github_pat_[A-Za-z0-9_]{12,}"
     r"|gh[pousr]_[A-Za-z0-9_]{12,}"
-    r"|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}"
+    r"|AIza[0-9A-Za-z_-]{16,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"
     r"|xox[baprs]-[A-Za-z0-9-]{12,}"
     r"|gsk_[A-Za-z0-9_-]{12,}"
     r"|pplx-[A-Za-z0-9_-]{12,}"
     r"|nvapi-[A-Za-z0-9_-]{12,}"
-    r"|hf_[A-Za-z0-9]{12,}"
+    r"|hf_[A-Za-z0-9_-]{12,}"
     r"|csk-[A-Za-z0-9_-]{12,}"
     r"|AQ\.[A-Za-z0-9_-]{16,}"
     r")"
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"']+)"
 )
 _WIN_USER_PATH_RE = re.compile(
     r"([A-Za-z]:[\\/]+Users[\\/]+)(?!Public(?:[\\/]|$)|Default(?:[\\/]|$)|All Users(?:[\\/]|$)|\[REDACTED-USER\])([^\\/:*?\"<>|\r\n]+)",
@@ -69,7 +74,7 @@ _WIN_USER_PATH_RE = re.compile(
 
 
 def is_local_ip(candidate: str) -> bool:
-    """Return True if candidate parses as an explicitly allowed local/loopback IP."""
+    """Return True if candidate parses as an explicitly allowed local/loopback/unspecified IP."""
     clean = candidate.strip()
     if "%" in clean:
         clean = clean.split("%", 1)[0]
@@ -80,14 +85,18 @@ def is_local_ip(candidate: str) -> bool:
     mapped = getattr(addr, "ipv4_mapped", None)
     if mapped is not None:
         addr = mapped
+    if addr.is_unspecified:
+        return True
     return any(addr in net for net in _LOCAL_NETS)
 
 
 def is_public_ipv4(candidate: str) -> bool:
-    """Return True if candidate is a valid IPv4 address outside local CIDRs."""
+    """Return True if candidate is a valid IPv4 address outside local CIDRs and 0.0.0.0."""
     try:
         addr = ipaddress.IPv4Address(candidate.strip())
     except ValueError:
+        return False
+    if addr.is_unspecified:
         return False
     return not any(addr in net for net in _LOCAL_NETS[:5])
 
@@ -104,6 +113,8 @@ def is_public_ip(candidate: str) -> bool:
     mapped = getattr(addr, "ipv4_mapped", None)
     if mapped is not None:
         addr = mapped
+    if addr.is_unspecified:
+        return False
     return not any(addr in net for net in _LOCAL_NETS)
 
 
@@ -164,6 +175,7 @@ def sanitize_ai_text(text: str) -> str:
     out = _CLI_SECRET_RE.sub(r"\1[REDACTED-SECRET]", out)
     out = _TOKEN_PREFIX_RE.sub("[REDACTED-SECRET]", out)
     out = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", out)
+    out = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", out)
     return redact_public_ips(out)
 
 
@@ -205,7 +217,7 @@ def validate_http_endpoint(url: str) -> str:
             "metadata",
             "100.100.100.200",
         }
-        or host.endswith(".internal")
+        or host.endswith((".internal", ".onion", ".localdomain", ".home.arpa"))
     ):
         raise ValueError("Blocked cloud metadata endpoint hostname under SSRF protection.")
     try:
@@ -231,3 +243,28 @@ def validate_http_endpoint(url: str) -> str:
             if _is_blocked_imds_ip(resolved):
                 raise ValueError("Blocked hostname resolving to link-local IMDS IP under SSRF protection.")
     return parsed.geturl().rstrip("/")
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every HTTP redirect hop with validate_http_endpoint before following."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        try:
+            validate_http_endpoint(newurl)
+        except ValueError as exc:
+            raise urllib.error.URLError(f"Redirect blocked by SSRF guard: {exc}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def safe_urlopen(req: urllib.request.Request, *, timeout: float = 5.0, context=None):
+    """Execute HTTP(S) request validating any 30x redirects against SSRF targets."""
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout, context=context)
+    opener = urllib.request.build_opener(
+        SafeHttpRedirectHandler(),
+        urllib.request.HTTPSHandler(context=context),
+    )
+    return opener.open(req, timeout=timeout)

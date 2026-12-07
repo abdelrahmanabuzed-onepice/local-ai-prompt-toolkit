@@ -13,9 +13,12 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from local_ai_prompt_toolkit.tools._privacy import (
+    safe_urlopen,
     sanitize_ai_text,
     validate_http_endpoint,
 )
+
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 def execute_ollama_model_benchmarker(
@@ -27,6 +30,8 @@ def execute_ollama_model_benchmarker(
 ) -> Dict[str, Any]:
     """Benchmark local LLM inference speed, prefill TPS, model load duration, and latency."""
     base_url = validate_http_endpoint(host)
+    if isinstance(max_tokens, bool) or int(max_tokens) < 1 or int(max_tokens) > 32768:
+        raise ValueError("max_tokens must be between 1 and 32768.")
     safe_host = sanitize_ai_text(base_url)
     url = f"{base_url}/api/generate"
     payload = {
@@ -49,8 +54,8 @@ def execute_ollama_model_benchmarker(
 
     start_wall = time.perf_counter()
     try:
-        with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        with safe_urlopen(req, timeout=30, context=ctx) as resp:
+            data = json.loads(resp.read(_MAX_RESPONSE_BYTES).decode("utf-8"))
         elapsed_wall = time.perf_counter() - start_wall
 
         eval_count = int(data.get("eval_count", 0) or 0)

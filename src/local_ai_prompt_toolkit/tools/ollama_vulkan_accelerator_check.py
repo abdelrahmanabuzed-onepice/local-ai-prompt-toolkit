@@ -15,6 +15,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from local_ai_prompt_toolkit.tools._privacy import (
+    safe_urlopen,
     sanitize_ai_text,
     validate_http_endpoint,
 )
@@ -143,14 +144,14 @@ def execute_ollama_vulkan_accelerator_check(
 
     try:
         req = urllib.request.Request(f"{base_url}/api/version")
-        with urllib.request.urlopen(req, timeout=3, context=ctx) as resp:
-            ver_data = json.loads(resp.read().decode("utf-8"))
+        with safe_urlopen(req, timeout=3, context=ctx) as resp:
+            ver_data = json.loads(resp.read(1024 * 1024).decode("utf-8"))
             daemon_version = ver_data.get("version", "unknown")
             daemon_online = True
 
         req_ps = urllib.request.Request(f"{base_url}/api/ps")
-        with urllib.request.urlopen(req_ps, timeout=3, context=ctx) as resp_ps:
-            ps_data = json.loads(resp_ps.read().decode("utf-8"))
+        with safe_urlopen(req_ps, timeout=3, context=ctx) as resp_ps:
+            ps_data = json.loads(resp_ps.read(1024 * 1024).decode("utf-8"))
             ps_summary = _summarize_ps_models(ps_data)
             active_models = ps_summary["names"]
             active_model_telemetry = ps_summary["details"]
