@@ -1,5 +1,7 @@
 """Offline extractive text summarizer ranking key sentences via TF-IDF and TextRank graph heuristics."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import math
@@ -7,6 +9,19 @@ import os
 import re
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+from local_ai_prompt_toolkit.tools._privacy import (
+    atomic_write_text,
+    has_symlink_or_reparse_ancestor,
+    read_safe_input_bytes,
+    sanitize_ai_text,
+    validate_safe_input_path,
+    validate_safe_output_path,
+)
+
+_ARABIC_STOPWORDS = {
+    "في", "من", "على", "إلى", "عن", "هذا", "هذه", "التي", "الذي", "كان", "إن", "أن", "لا", "ما", "مع", "أو", "ثم",
+}
 
 STOPWORDS = {
     "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are", "aren't",
@@ -28,18 +43,22 @@ STOPWORDS = {
 
 
 def _split_sentences(text: str) -> List[str]:
-    """Split text into sentences while respecting abbreviations and punctuation."""
-    raw = re.split(r"(?<=[.!?])\s+", text.strip())
+    """Split bilingual (Arabic/English) text into sentences while respecting punctuation."""
+    raw = re.split(r"(?<=[.!?؟])\s+", text.strip())
     return [s.strip() for s in raw if len(s.strip()) > 15]
 
 
 def _score_sentences_tfidf(sentences: List[str]) -> List[float]:
-    """Score sentences based on word frequency and inverse document frequency across sentences."""
+    """Score bilingual (Arabic + English) sentences using TF-IDF across the document."""
     words_per_sentence = []
     doc_freq: Dict[str, int] = {}
 
     for s in sentences:
-        words = [w.lower() for w in re.findall(r"\b[a-zA-Z]{3,}\b", s) if w.lower() not in STOPWORDS]
+        words = [
+            w.lower()
+            for w in re.findall(r"[\u0600-\u06FF]{2,}|[a-zA-Z]{3,}", s)
+            if w.lower() not in STOPWORDS and w not in _ARABIC_STOPWORDS
+        ]
         words_per_sentence.append(words)
         unique_words = set(words)
         for w in unique_words:
@@ -79,9 +98,16 @@ def execute_text_summarizer_extractor(
     Returns:
         Structured dictionary reporting summary sentences and compression metrics.
     """
+    if isinstance(sentence_count, bool) or not isinstance(sentence_count, int) or sentence_count < 1:
+        raise ValueError("sentence_count must be a positive integer.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
+    if input_path is not None and (text is None or os.path.exists(input_path) or has_symlink_or_reparse_ancestor(input_path)):
+        validate_safe_input_path(input_path, field_name="input_path")
+    if text is not None and not isinstance(text, str):
+        raise ValueError("text must be a string.")
     if input_path and os.path.isfile(input_path):
-        with open(input_path, mode="r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
+        content = read_safe_input_bytes(input_path, field_name="input_path").decode("utf-8-sig", errors="replace").lstrip("\ufeff")
     elif text is not None:
         content = text
     else:
@@ -116,9 +142,7 @@ def execute_text_summarizer_extractor(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -150,7 +174,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(res["summary_text"])
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_ai_text(str(exc))}\n")
         return 1
 
 

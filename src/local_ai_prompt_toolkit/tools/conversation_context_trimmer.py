@@ -1,10 +1,21 @@
 """Multi-turn conversation chat history compactor and sliding context trimmer."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import sys
 from typing import Any, Dict, List, Optional
+
+from local_ai_prompt_toolkit.tools._privacy import (
+    atomic_write_text,
+    has_symlink_or_reparse_ancestor,
+    read_safe_input_bytes,
+    sanitize_ai_text,
+    validate_safe_input_path,
+    validate_safe_output_path,
+)
 
 
 def execute_conversation_context_trimmer(
@@ -15,29 +26,32 @@ def execute_conversation_context_trimmer(
     preserve_last_n_turns: int = 4,
     output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Trim multi-turn conversation messages to fit within token boundaries.
-
-    Args:
-        messages: List of message dictionaries with 'role' and 'content'.
-        input_path: Path to JSON file containing messages array.
-        max_tokens: Token ceiling for preserved conversation context.
-        keep_system_prompt: Ensure initial system message is never pruned.
-        preserve_last_n_turns: Always preserve the most recent user/assistant turns.
-        output_path: Optional path to save trimmed conversation JSON.
-
-    Returns:
-        Structured dictionary reporting trimmed history and token counts.
-    """
+    """Trim multi-turn conversation messages to fit within token boundaries."""
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
+        raise ValueError("max_tokens must be a positive integer.")
+    if isinstance(preserve_last_n_turns, bool) or not isinstance(preserve_last_n_turns, int) or preserve_last_n_turns < 0:
+        raise ValueError("preserve_last_n_turns must be >= 0.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
+    if input_path is not None and (messages is None or os.path.exists(input_path) or has_symlink_or_reparse_ancestor(input_path)):
+        validate_safe_input_path(input_path, field_name="input_path")
     if input_path and os.path.isfile(input_path):
-        with open(input_path, mode="r", encoding="utf-8") as f:
-            raw_data = json.load(f)
-            messages = raw_data if isinstance(raw_data, list) else raw_data.get("messages", [])
+        raw_data = json.loads(read_safe_input_bytes(input_path, field_name="input_path").decode("utf-8-sig"))
+        if isinstance(raw_data, list):
+            messages = raw_data
+        elif isinstance(raw_data, dict):
+            messages = raw_data.get("messages", [])
+        else:
+            raise ValueError("Conversation JSON must be a list or object with 'messages'.")
     elif messages is None:
         raise ValueError("Either messages or input_path must be specified.")
+    if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
+        raise ValueError("Conversation messages must be a list of message dictionaries.")
 
     # Estimate tokens per message (4 chars ~= 1 token + 4 tokens overhead)
-    def estimate_msg_tokens(msg: Dict[str, str]) -> int:
-        return max(1, len(msg.get("content", "")) // 4) + 4
+    def estimate_msg_tokens(msg: Dict[str, Any]) -> int:
+        content = msg.get("content", "") if isinstance(msg, dict) else ""
+        return max(1, len(str(content or "")) // 4) + 4
 
     total_initial_tokens = sum(estimate_msg_tokens(m) for m in messages)
     if total_initial_tokens <= max_tokens:
@@ -58,9 +72,16 @@ def execute_conversation_context_trimmer(
         system_tokens = sum(estimate_msg_tokens(m) for m in system_msgs)
         budget_for_turns = max_tokens - system_tokens
 
-        # Protect last N messages
-        recent_tail = non_system_msgs[-preserve_last_n_turns:] if len(non_system_msgs) >= preserve_last_n_turns else non_system_msgs
-        older_head = non_system_msgs[:-preserve_last_n_turns] if len(non_system_msgs) >= preserve_last_n_turns else []
+        # Protect last N turns cleanly (guard against preserve_last_n_turns == 0 Python '-0:' slice bug)
+        if preserve_last_n_turns <= 0:
+            recent_tail: List[Dict[str, str]] = []
+            older_head: List[Dict[str, str]] = list(non_system_msgs)
+        elif len(non_system_msgs) <= preserve_last_n_turns:
+            recent_tail = list(non_system_msgs)
+            older_head = []
+        else:
+            recent_tail = non_system_msgs[-preserve_last_n_turns:]
+            older_head = non_system_msgs[:-preserve_last_n_turns]
 
         selected_turns: List[Dict[str, str]] = list(recent_tail)
         current_turn_tokens = sum(estimate_msg_tokens(m) for m in selected_turns)
@@ -89,9 +110,7 @@ def execute_conversation_context_trimmer(
         }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -129,7 +148,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Conversation Context: {res['original_message_count']} -> {res['final_message_count']} messages ({res['final_estimated_tokens']} tokens, trimmed: {res['trimmed']})")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_ai_text(str(exc))}\n")
         return 1
 
 

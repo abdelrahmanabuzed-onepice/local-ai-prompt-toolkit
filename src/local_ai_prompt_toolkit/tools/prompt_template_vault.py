@@ -8,15 +8,55 @@ import sys
 from typing import Any, Dict, List, Optional
 
 
+from local_ai_prompt_toolkit.tools._privacy import (
+    atomic_write_text,
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    read_safe_input_bytes,
+    sanitize_ai_text,
+    validate_safe_output_path,
+)
+
+_is_reparse_or_symlink = has_symlink_or_reparse_ancestor
+
+
+def _semver_sort_key(version: str) -> tuple:
+    """Parse SemVer version strings cleanly so 1.10.0 sorts numerically above 1.9.0."""
+    m = re.match(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$", str(version or ""))
+    if not m:
+        return (0, 0, 0, str(version or ""))
+    return (
+        int(m.group(1)),
+        int(m.group(2) or 0),
+        int(m.group(3) or 0),
+        0 if not m.group(4) else 1,
+        m.group(4),
+    )
+
+
 class PromptTemplateVault:
     """In-memory and file-backed prompt template registry."""
 
     def __init__(self, storage_path: Optional[str] = None):
+        if storage_path is not None:
+            validate_safe_output_path(storage_path, field_name="storage_path")
         self.storage_path = storage_path
         self.templates: Dict[str, Dict[str, Any]] = {}
-        if storage_path and os.path.isfile(storage_path):
-            with open(storage_path, "r", encoding="utf-8") as f:
-                self.templates = json.load(f)
+        if storage_path and os.path.lexists(storage_path):
+            try:
+                raw_vault = read_safe_input_bytes(storage_path, field_name="storage_path").decode("utf-8-sig")
+                loaded = json.loads(raw_vault)
+                if not isinstance(loaded, dict) or not all(
+                    isinstance(v, dict) and isinstance(v.get("name"), str) and isinstance(v.get("template"), str)
+                    for v in loaded.values()
+                ):
+                    raise ValueError(
+                        "Prompt vault storage must map keys to template objects containing 'name' and 'template'."
+                    )
+                self.templates = loaded
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Corrupted prompt vault JSON: {exc}") from exc
 
     def register(
         self,
@@ -27,6 +67,14 @@ class PromptTemplateVault:
         required_params: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Register a new template or revision."""
+        if not isinstance(name, str) or not name.strip() or has_control_chars(name):
+            raise ValueError("Template name must be a non-empty string.")
+        if not isinstance(template, str):
+            raise ValueError("Template body must be a string.")
+        if not isinstance(version, str) or not version.strip() or has_control_chars(version):
+            raise ValueError("Template version must be a non-empty string.")
+        name = name.strip()
+        version = version.strip()
         # Find parameters defined as {{param_name}}
         inferred = re.findall(r"\{\{([a-zA-Z0-9_]+)\}\}", template)
         req_params = required_params or sorted(list(set(inferred)))
@@ -42,14 +90,16 @@ class PromptTemplateVault:
         self.templates[key] = entry
 
         if self.storage_path:
-            os.makedirs(os.path.dirname(os.path.abspath(self.storage_path)) or ".", exist_ok=True)
-            with open(self.storage_path, "w", encoding="utf-8") as f:
-                json.dump(self.templates, f, indent=2, ensure_ascii=False)
+            atomic_write_text(self.storage_path, json.dumps(self.templates, indent=2, ensure_ascii=False), encoding="utf-8")
 
         return entry
 
     def render(self, name: str, version: Optional[str] = None, params: Optional[Dict[str, Any]] = None) -> str:
         """Single-pass interpolate parameters into prompt template, preventing nested placeholder expansion."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Template name must be a non-empty string.")
+        if params is not None and not isinstance(params, dict):
+            raise ValueError("Template render parameters must be a dict mapping.")
         params = params or {}
         # Find template
         matching = [v for k, v in self.templates.items() if v["name"] == name]
@@ -57,15 +107,16 @@ class PromptTemplateVault:
             raise KeyError(f"Template '{name}' not found in vault.")
 
         if version:
-            selected = next((m for m in matching if m["version"] == version), None)
+            selected = next((m for m in matching if m.get("version") == version), None)
             if not selected:
                 raise KeyError(f"Version '{version}' for template '{name}' not found.")
         else:
-            # Pick latest version
-            selected = matching[-1]
+            # Pick highest semantic version rather than dict insertion order
+            selected = max(matching, key=lambda m: _semver_sort_key(str(m.get("version", "0.0.0"))))
 
         # Validate required parameters
-        missing = [p for p in selected["required_params"] if p not in params]
+        req_params = selected.get("required_params") or []
+        missing = [p for p in req_params if p not in params]
         if missing:
             raise ValueError(f"Missing required template parameter(s): {missing}")
 
@@ -99,6 +150,8 @@ def execute_prompt_template_vault(
     Returns:
         Structured dictionary reporting operation result.
     """
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
     vault = PromptTemplateVault(storage_path=vault_path)
 
     if action == "register":
@@ -112,6 +165,8 @@ def execute_prompt_template_vault(
         }
 
     elif action == "render":
+        if params is not None and not isinstance(params, dict):
+            raise ValueError("Template render parameters must be a JSON object.")
         rendered = vault.render(name=name, version=version, params=params or {})
         result = {
             "status": "success",
@@ -132,9 +187,7 @@ def execute_prompt_template_vault(
         raise ValueError(f"Unknown action: {action}. Choose 'register', 'render', or 'list'.")
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2, ensure_ascii=False)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -181,7 +234,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Action '{res['action']}' completed successfully")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        from local_ai_prompt_toolkit.tools._privacy import sanitize_ai_text
+
+        sys.stderr.write(f"Error: {sanitize_ai_text(str(exc))}\n")
         return 1
 
 

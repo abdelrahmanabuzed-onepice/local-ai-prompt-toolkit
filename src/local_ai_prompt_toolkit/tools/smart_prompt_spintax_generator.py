@@ -1,23 +1,36 @@
 """Polymorphic prompt generator with recursive nested spintax expansion and Jaccard uniqueness scoring."""
 
+from __future__ import annotations
+
 import argparse
 import json
+import math
 import os
 import random
 import re
 import sys
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
+
+from local_ai_prompt_toolkit.tools._privacy import (
+    atomic_write_text,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    read_safe_input_bytes,
+    sanitize_ai_text,
+    validate_safe_output_path,
+)
 
 
-def _expand_spintax_once(text: str) -> str:
-    """Resolve the innermost spintax group {option1|option2|...}."""
-    pattern = re.compile(r"\{([^{}]+)\}")
+def _expand_spintax_once(text: str, rng: Optional[random.Random] = None) -> str:
+    """Resolve the innermost spintax group {option1|option2|...} with isolated RNG."""
+    chooser = rng or random
+    pattern = re.compile(r"\{([^{}|]*(?:\|[^{}|]*)+)\}")
     while True:
         match = pattern.search(text)
         if not match:
             break
         options = match.group(1).split("|")
-        choice = random.choice(options)
+        choice = chooser.choice(options)
         text = text[: match.start()] + choice + text[match.end() :]
     return text
 
@@ -42,20 +55,17 @@ def execute_smart_prompt_spintax_generator(
     seed: Optional[int] = None,
     output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Generate diverse prompt variations using nested spintax patterns.
+    """Generate diverse prompt variations using nested spintax patterns without mutating global RNG."""
+    if not isinstance(template, str):
+        raise ValueError("template must be a string.")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError("count must be a positive integer.")
+    if isinstance(min_uniqueness, bool) or not isinstance(min_uniqueness, (int, float)) or not math.isfinite(min_uniqueness):
+        raise ValueError("min_uniqueness must be a finite number.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
 
-    Args:
-        template: Input template containing nested spintax expressions (e.g. '{Write|Draft} a {clean|robust} script').
-        count: Desired number of distinct variations.
-        min_uniqueness: Minimum average Jaccard distance required.
-        seed: Optional RNG seed for deterministic reproduction.
-        output_path: Optional path to write output JSON.
-
-    Returns:
-        Structured dictionary listing generated variations and uniqueness score.
-    """
-    if seed is not None:
-        random.seed(seed)
+    rng = random.Random(seed) if seed is not None else random.Random()
 
     variations: List[str] = []
     seen = set()
@@ -64,7 +74,7 @@ def execute_smart_prompt_spintax_generator(
 
     while len(variations) < count and attempts < max_attempts:
         attempts += 1
-        expanded = _expand_spintax_once(template).strip()
+        expanded = _expand_spintax_once(template, rng=rng).strip()
         if expanded not in seen:
             seen.add(expanded)
             variations.append(expanded)
@@ -89,9 +99,7 @@ def execute_smart_prompt_spintax_generator(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -114,9 +122,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         tmpl = args.template
-        if os.path.isfile(tmpl):
-            with open(tmpl, "r", encoding="utf-8") as f:
-                tmpl = f.read()
+        if tmpl and (
+            os.path.isfile(tmpl)
+            or is_symlink_or_reparse(tmpl)
+            or (("/" in tmpl or "\\" in tmpl) and has_symlink_or_reparse_ancestor(tmpl))
+        ):
+            tmpl = read_safe_input_bytes(tmpl, field_name="template").decode("utf-8-sig")
 
         res = execute_smart_prompt_spintax_generator(
             template=tmpl,
@@ -129,7 +140,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  {idx}. {var}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_ai_text(str(exc))}\n")
         return 1
 
 

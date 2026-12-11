@@ -1,17 +1,33 @@
 """Offline vector cosine similarity ranker and semantic retrieval scoring utility."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import math
 import os
+import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+from local_ai_prompt_toolkit.tools._privacy import (
+    atomic_write_text,
+    has_symlink_or_reparse_ancestor,
+    read_safe_input_bytes,
+    sanitize_ai_text,
+    validate_safe_output_path,
+)
+
 
 def _cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
-    """Compute exact cosine similarity between two numeric vectors."""
+    """Compute exact cosine similarity between two finite numeric vectors."""
+    if not isinstance(vec_a, (list, tuple)) or not isinstance(vec_b, (list, tuple)):
+        raise ValueError("Vectors must be sequences of finite numbers.")
     if len(vec_a) != len(vec_b):
         raise ValueError(f"Vector dimension mismatch: {len(vec_a)} vs {len(vec_b)}")
+    for val in list(vec_a) + list(vec_b):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError("Vectors must contain only finite real numbers.")
 
     dot_product = sum(a * b for a, b in zip(vec_a, vec_b))
     norm_a = math.sqrt(sum(a * a for a in vec_a))
@@ -28,7 +44,7 @@ def _bag_of_words_vectorize(query: str, corpus: List[str]) -> Tuple[List[float],
     vocabulary: Dict[str, int] = {}
     
     def tokenize(s: str) -> List[str]:
-        return [w.lower() for w in s.split() if w.strip()]
+        return re.findall(r"[\u0600-\u06FF\w]+", s.lower())
 
     all_texts = [query] + corpus
     for t in all_texts:
@@ -72,6 +88,13 @@ def execute_embedding_similarity_ranker(
     Returns:
         Structured dictionary listing ranked document IDs and similarity scores.
     """
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise ValueError("top_k must be a positive integer.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
+    if query_text is not None and not isinstance(query_text, str):
+        raise ValueError("query_text must be a string.")
+
     ranked_results: List[Dict[str, Any]] = []
 
     if query_vector is not None and document_vectors is not None:
@@ -109,9 +132,7 @@ def execute_embedding_similarity_ranker(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -133,9 +154,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.docs_json and os.path.isfile(args.docs_json):
-            with open(args.docs_json, "r", encoding="utf-8") as f:
-                docs = json.load(f)
+        if args.docs_json and (os.path.exists(args.docs_json) or os.path.islink(args.docs_json) or has_symlink_or_reparse_ancestor(args.docs_json)):
+            docs = json.loads(read_safe_input_bytes(args.docs_json, field_name="docs_json").decode("utf-8-sig"))
         else:
             docs = [
                 {"id": "doc1", "text": "Python systems engineering with zero-copy socket buffers."},
@@ -153,7 +173,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  [{r['similarity_score']:.4f}] {r['id']}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_ai_text(str(exc))}\n")
         return 1
 
 

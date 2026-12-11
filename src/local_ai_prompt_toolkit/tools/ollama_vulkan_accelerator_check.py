@@ -15,9 +15,11 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from local_ai_prompt_toolkit.tools._privacy import (
+    atomic_write_text,
     safe_urlopen,
     sanitize_ai_text,
     validate_http_endpoint,
+    validate_safe_output_path,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,12 +46,17 @@ def _detect_gpus() -> List[Dict[str, Any]]:
                 timeout=5,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                data = json.loads(proc.stdout)
+                data = json.loads(proc.stdout.lstrip("\ufeff"))
                 if isinstance(data, dict):
                     data = [data]
                 for item in data:
+                    if not isinstance(item, dict):
+                        continue
                     ram = item.get("AdapterRAM")
-                    ram_int = int(ram) if ram is not None else 0
+                    try:
+                        ram_int = 0 if (ram is None or isinstance(ram, bool)) else int(ram)
+                    except (TypeError, ValueError):
+                        ram_int = 0
                     # WMI Win32_VideoController.AdapterRAM is uint32 and saturates near 4 GiB (e.g. 4095 MiB = 0xFFF00000)
                     vram_capped = ram_int < 0 or ram_int >= 0xFFF00000
                     vram_mb = 0 if ram_int <= 0 else round(ram_int / (1024 * 1024))
@@ -110,12 +117,24 @@ def _check_vulkan_libraries() -> Dict[str, bool]:
 
 def _summarize_ps_models(ps_data: Dict[str, Any]) -> Dict[str, Any]:
     """Extract loaded model names and GPU VRAM vs total size offload ratio."""
+    if not isinstance(ps_data, dict):
+        return {"names": [], "details": []}
     models: List[str] = []
     details: List[Dict[str, Any]] = []
     for m in ps_data.get("models", []):
+        if not isinstance(m, dict):
+            continue
         name = str(m.get("name", ""))
-        size_bytes = int(m.get("size") or 0)
-        vram_bytes = int(m.get("size_vram") or 0)
+        raw_sz = m.get("size")
+        raw_vr = m.get("size_vram")
+        try:
+            size_bytes = 0 if (raw_sz is None or isinstance(raw_sz, bool)) else int(raw_sz)
+        except (TypeError, ValueError):
+            size_bytes = 0
+        try:
+            vram_bytes = 0 if (raw_vr is None or isinstance(raw_vr, bool)) else int(raw_vr)
+        except (TypeError, ValueError):
+            vram_bytes = 0
         offload_pct = round((vram_bytes / size_bytes) * 100.0, 1) if size_bytes > 0 else 0.0
         models.append(name)
         details.append({
@@ -133,6 +152,8 @@ def execute_ollama_vulkan_accelerator_check(
 ) -> Dict[str, Any]:
     """Audit GPU accelerators, Vulkan runtime presence, and Ollama VRAM offloading."""
     base_url = validate_http_endpoint(host)
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
     gpus = _detect_gpus()
     vulkan_state = _check_vulkan_libraries()
 
@@ -145,13 +166,13 @@ def execute_ollama_vulkan_accelerator_check(
     try:
         req = urllib.request.Request(f"{base_url}/api/version")
         with safe_urlopen(req, timeout=3, context=ctx) as resp:
-            ver_data = json.loads(resp.read(1024 * 1024).decode("utf-8"))
-            daemon_version = ver_data.get("version", "unknown")
+            ver_data = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
+            daemon_version = str(ver_data.get("version", "unknown")) if isinstance(ver_data, dict) else "unknown"
             daemon_online = True
 
         req_ps = urllib.request.Request(f"{base_url}/api/ps")
         with safe_urlopen(req_ps, timeout=3, context=ctx) as resp_ps:
-            ps_data = json.loads(resp_ps.read(1024 * 1024).decode("utf-8"))
+            ps_data = json.loads(resp_ps.read(1024 * 1024).decode("utf-8", errors="replace"))
             ps_summary = _summarize_ps_models(ps_data)
             active_models = ps_summary["names"]
             active_model_telemetry = ps_summary["details"]
@@ -188,9 +209,7 @@ def execute_ollama_vulkan_accelerator_check(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -221,7 +240,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  [Recommendation] {rec}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_ai_text(str(exc))}\n")
         return 1
 
 

@@ -10,6 +10,16 @@ import re
 import sys
 from typing import Any, Dict, List, Optional
 
+from local_ai_prompt_toolkit.tools._privacy import (
+    atomic_write_text,
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    read_safe_input_bytes,
+    sanitize_ai_text,
+    validate_safe_input_path,
+    validate_safe_output_path,
+)
+
 # Standard context windows and character-to-token ratios
 MODEL_PROFILES = {
     "llama3-8b": {"context_window": 8192, "char_per_token": 3.8, "arabic_char_per_token": 2.0, "overhead_per_message": 3},
@@ -17,6 +27,8 @@ MODEL_PROFILES = {
     "llama3.1-8b": {"context_window": 131072, "char_per_token": 3.8, "arabic_char_per_token": 2.0, "overhead_per_message": 3},
     "qwen2.5-7b": {"context_window": 32768, "char_per_token": 3.7, "arabic_char_per_token": 1.9, "overhead_per_message": 3},
     "qwen2.5-14b": {"context_window": 32768, "char_per_token": 3.7, "arabic_char_per_token": 1.9, "overhead_per_message": 3},
+    "qwen2.5-32b": {"context_window": 32768, "char_per_token": 3.7, "arabic_char_per_token": 1.9, "overhead_per_message": 3},
+    "llama3.2-3b": {"context_window": 131072, "char_per_token": 3.8, "arabic_char_per_token": 2.0, "overhead_per_message": 3},
     "mistral-7b": {"context_window": 32768, "char_per_token": 3.9, "arabic_char_per_token": 2.0, "overhead_per_message": 3},
     "gpt-4o": {"context_window": 128000, "char_per_token": 4.0, "arabic_char_per_token": 2.1, "overhead_per_message": 4},
     "gpt-4": {"context_window": 8192, "char_per_token": 4.0, "arabic_char_per_token": 2.1, "overhead_per_message": 4},
@@ -24,6 +36,16 @@ MODEL_PROFILES = {
     "claude-sonnet-4": {"context_window": 200000, "char_per_token": 3.7, "arabic_char_per_token": 2.0, "overhead_per_message": 3},
     "gemini-2.5-flash": {"context_window": 1048576, "char_per_token": 4.0, "arabic_char_per_token": 2.2, "overhead_per_message": 3},
 }
+
+
+def _is_arabic_char(ch: str) -> bool:
+    """Return True if *ch* belongs to Unicode Arabic basic, supplement, or presentation-form blocks."""
+    return (
+        "\u0600" <= ch <= "\u06FF"
+        or "\u0750" <= ch <= "\u077F"
+        or "\uFB50" <= ch <= "\uFDFF"
+        or "\uFE70" <= ch <= "\uFEFF"
+    )
 
 
 def _estimate_tokens(
@@ -36,7 +58,7 @@ def _estimate_tokens(
         return 0
     tokens = re.findall(r"\w+|[^\w\s]", text)
     by_tokens = len(tokens)
-    arabic_chars = sum(1 for ch in text if "\u0600" <= ch <= "\u06FF")
+    arabic_chars = sum(1 for ch in text if _is_arabic_char(ch))
     other_chars = len(text) - arabic_chars
     by_chars = (arabic_chars / arabic_char_per_token) + (other_chars / char_per_token)
     return max(1, int(math.ceil((by_tokens * 0.4) + (by_chars * 0.6))))
@@ -61,9 +83,18 @@ def execute_token_budget_estimator(
     Returns:
         Structured dictionary reporting token counts and headroom percentage.
     """
+    if isinstance(reserved_output_tokens, bool) or not isinstance(reserved_output_tokens, int) or reserved_output_tokens < 0:
+        raise ValueError("reserved_output_tokens must be a non-negative integer.")
+    if not isinstance(target_model, str) or not target_model.strip() or has_control_chars(target_model):
+        raise ValueError("Invalid target_model.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
+    if input_path is not None and (text is None or os.path.exists(input_path) or has_symlink_or_reparse_ancestor(input_path)):
+        validate_safe_input_path(input_path, field_name="input_path")
+    if text is not None and not isinstance(text, str):
+        raise ValueError("text must be a string.")
     if input_path and os.path.isfile(input_path):
-        with open(input_path, mode="r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
+        content = read_safe_input_bytes(input_path, field_name="input_path").decode("utf-8-sig", errors="replace").lstrip("\ufeff")
     elif text is not None:
         content = text
     else:
@@ -77,7 +108,7 @@ def execute_token_budget_estimator(
         char_per_token=profile["char_per_token"],
         arabic_char_per_token=profile.get("arabic_char_per_token", 2.0),
     )
-    arabic_char_count = sum(1 for ch in content if "\u0600" <= ch <= "\u06FF")
+    arabic_char_count = sum(1 for ch in content if _is_arabic_char(ch))
     total_budget = profile["context_window"]
     available_headroom = total_budget - estimated_input_tokens - reserved_output_tokens
     fits_in_context = available_headroom >= 0
@@ -97,9 +128,7 @@ def execute_token_budget_estimator(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -145,7 +174,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Model {res['model']}: {res['estimated_prompt_tokens']} prompt tokens ({res['utilization_percent']}% utilized, {fit_str})")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_ai_text(str(exc))}\n")
         return 1
 
 

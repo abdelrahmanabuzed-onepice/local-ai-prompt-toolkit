@@ -13,12 +13,29 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from local_ai_prompt_toolkit.tools._privacy import (
+    atomic_write_text,
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    read_safe_input_bytes,
     safe_urlopen,
     sanitize_ai_text,
     validate_http_endpoint,
+    validate_safe_output_path,
 )
 
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+_is_reparse_or_symlink = has_symlink_or_reparse_ancestor
+
+
+def _safe_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
 
 
 def execute_ollama_model_benchmarker(
@@ -30,8 +47,14 @@ def execute_ollama_model_benchmarker(
 ) -> Dict[str, Any]:
     """Benchmark local LLM inference speed, prefill TPS, model load duration, and latency."""
     base_url = validate_http_endpoint(host)
-    if isinstance(max_tokens, bool) or int(max_tokens) < 1 or int(max_tokens) > 32768:
+    if not isinstance(model, str) or not model.strip() or has_control_chars(model):
+        raise ValueError("model must be a non-empty string without control characters.")
+    if not isinstance(prompt, str):
+        raise ValueError("prompt must be a string.")
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1 or max_tokens > 32768:
         raise ValueError("max_tokens must be between 1 and 32768.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
     safe_host = sanitize_ai_text(base_url)
     url = f"{base_url}/api/generate"
     payload = {
@@ -55,14 +78,16 @@ def execute_ollama_model_benchmarker(
     start_wall = time.perf_counter()
     try:
         with safe_urlopen(req, timeout=30, context=ctx) as resp:
-            data = json.loads(resp.read(_MAX_RESPONSE_BYTES).decode("utf-8"))
+            data = json.loads(resp.read(_MAX_RESPONSE_BYTES).decode("utf-8", errors="replace"))
         elapsed_wall = time.perf_counter() - start_wall
+        if not isinstance(data, dict):
+            raise ValueError("Ollama API returned a non-object JSON payload.")
 
-        eval_count = int(data.get("eval_count", 0) or 0)
-        eval_duration_ns = int(data.get("eval_duration", 0) or 0)
-        prompt_eval_count = int(data.get("prompt_eval_count", 0) or 0)
-        prompt_eval_duration_ns = int(data.get("prompt_eval_duration", 0) or 0)
-        load_duration_ns = int(data.get("load_duration", 0) or 0)
+        eval_count = _safe_int(data.get("eval_count"))
+        eval_duration_ns = _safe_int(data.get("eval_duration"))
+        prompt_eval_count = _safe_int(data.get("prompt_eval_count"))
+        prompt_eval_duration_ns = _safe_int(data.get("prompt_eval_duration"))
+        load_duration_ns = _safe_int(data.get("load_duration"))
 
         eval_duration_s = eval_duration_ns / 1e9 if eval_duration_ns > 0 else elapsed_wall
         prompt_eval_s = prompt_eval_duration_ns / 1e9 if prompt_eval_duration_ns > 0 else 0.0
@@ -84,7 +109,7 @@ def execute_ollama_model_benchmarker(
             "generation_time_seconds": round(eval_duration_s, 3),
             "prompt_eval_time_seconds": round(prompt_eval_s, 3),
             "wall_time_seconds": round(elapsed_wall, 3),
-            "response_sample": sanitize_ai_text(str(data.get("response", ""))[:120]),
+            "response_sample": sanitize_ai_text(str(data.get("response") or "")[:120]),
         }
 
     except (urllib.error.URLError, ConnectionRefusedError, OSError, ValueError) as ex:
@@ -103,9 +128,7 @@ def execute_ollama_model_benchmarker(
         }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2, ensure_ascii=False)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -131,8 +154,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         prompt_text = args.prompt
         if args.prompt_file:
-            with open(args.prompt_file, "r", encoding="utf-8") as pf:
-                prompt_text = pf.read()
+            prompt_text = read_safe_input_bytes(args.prompt_file, field_name="prompt_file").decode("utf-8-sig")
         res = execute_ollama_model_benchmarker(
             model=args.model,
             prompt=prompt_text,
@@ -149,7 +171,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Notice: {res['error']}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_ai_text(str(exc))}\n")
         return 1
 
 
